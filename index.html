@@ -2084,7 +2084,7 @@ function renderRevenue() {
     return;
   }
 
-  const STATUS_CLS = { 'Paid': 'badge-green', 'Approved': 'badge-blue', 'Pending': 'badge-amber', 'No tracker row yet': 'badge-red' };
+  const STATUS_CLS = { 'Paid': 'badge-green', 'Approved': 'badge-blue', 'Pending': 'badge-amber', 'No tracker row yet': 'badge-red', 'Ticket, no commission': 'badge-gray' };
   const SOURCE_CLS = { 'Whop': 'badge-purple', 'Commas': 'badge-blue', 'Manual': 'badge-amber', 'Unverified': 'badge-red' };
 
   document.getElementById('rev-tbody').innerHTML = payments.map(p => `

@@ -596,6 +596,9 @@ COMMAS_KEY = os.environ.get('COMMAS_API_KEY', '')
 TRACKER_START = '2026-04-01'     # earlier payments are revenue history only, never commission rows
 MANUAL_PREFIXES = ('WIRE-', 'ZELLE-', 'MANUAL-', 'CASH-', 'CHECK-')   # off-processor payments Loic approved
 ROW_GRACE = 10 * 60              # n8n's webhook gets 10 min to create the row first (it prefills setter/closer)
+# Whop products that count as revenue but are never a commission row: sold by the masterclass
+# funnel, not on a sales call. n8n WF03 skips the same product.
+NO_COMMISSION_PRODUCTS = {'prod_pqqEC0lUT7twK'}   # VIP MASTERCLASS TICKET ($27 First Deal Kit), 2026-12-02
 UNKNOWN_GRACE = 60 * 60          # a new row whose id Whop/Commas don't list yet counts for 1h, then is flagged
 PROC_ACTIVE_EVERY = 5 * 60
 PROC_IDLE_EVERY = 30 * 60
@@ -681,7 +684,8 @@ def whop_entry(w):
             'refunded': refunded, 'net': round(gross - refunded, 2),
             'name': ((w.get('billing_address') or {}).get('name') or '').strip(),
             'email': ((w.get('user') or {}).get('email') or '').lower() or None,
-            'membership': (w.get('membership') or {}).get('id')}
+            'membership': (w.get('membership') or {}).get('id'),
+            'commission': (w.get('product') or {}).get('id') not in NO_COMMISSION_PRODUCTS}
 
 
 def fetch_commas():
@@ -709,7 +713,7 @@ def commas_entry(t):
     return {'id': t.get('public_transaction_id') or str(t.get('id')), 'source': 'Commas', 'ts': ts,
             'date': biz_date(ts), 'gross': gross, 'refunded': refunded, 'net': round(gross - refunded, 2),
             'name': (fan.get('name') or '').strip(), 'email': (fan.get('email') or '').lower() or None,
-            'membership': None}
+            'membership': None, 'commission': True}
 
 
 def sync_processors():
@@ -788,7 +792,7 @@ def reconcile():
             continue
         rs = by_pid.get(pid)
         if not rs:
-            if p['net'] > 0 and now - p['ts'] > ROW_GRACE:
+            if p['net'] > 0 and p.get('commission', True) and now - p['ts'] > ROW_GRACE:
                 creates.append(p)
             continue
         f = rs[0].get('fields') or {}
@@ -816,6 +820,18 @@ def reconcile():
         log('[reconcile] ' + summary['held'])
         return summary
     for p in creates:
+        # The cache can be minutes behind Airtable (idle sync), so ask Airtable itself before
+        # adding a row: on 2026-11-28 n8n's row was 10 min old and still got a duplicate.
+        try:
+            found = list_records(t.id, "{Whop Payment ID}='%s'" % p['id'].replace("'", ''), t.fields)
+        except Exception as e:
+            log('[reconcile] could not check Airtable for %s, no row created: %s' % (p['id'], str(e)[:150]))
+            continue
+        if found:
+            for rec in found:
+                cache_write(t, rec)
+            log('[reconcile] %s already has a row in Airtable (cache was behind): none created' % p['id'])
+            continue
         email = p['email']
         fields = {'Lead Name': p['name'] or '(no name on payment)', 'Deal Amount': p['net'], 'Close Date': p['date'],
                   'Whop Payment ID': p['id'], 'Status': 'Pending', 'AI Setter': False,
@@ -947,7 +963,8 @@ def revenue_payments(annotated):
             continue
         out.append({'id': pid, 'source': p['source'], 'date': p['date'], 'amount': p['net'],
                     'name': f.get('Lead Name') or p['name'], 'closer': f.get('Closer'), 'setter': f.get('Setter'),
-                    'status': f.get('Status') or ('History' if p['date'] < TRACKER_START else 'No tracker row yet')})
+                    'status': f.get('Status') or ('History' if p['date'] < TRACKER_START
+                                                  else 'No tracker row yet' if p.get('commission', True) else 'Ticket, no commission')})
     for r in annotated:
         if r['pay']['counts'] and r['pay']['source'] in ('Manual', 'Unverified'):
             f = r['fields']
@@ -964,7 +981,7 @@ def processor_health(annotated):
         pays = dict(LEDGER['payments'])
     ids = {(r['fields'].get('Whop Payment ID') or '').strip() for r in annotated}
     now = time.time()
-    missing = [p for p in pays.values() if p['date'] >= TRACKER_START and p['net'] > 0
+    missing = [p for p in pays.values() if p['date'] >= TRACKER_START and p['net'] > 0 and p.get('commission', True)
                and p['id'] not in ids and now - p['ts'] > ROW_GRACE]
     flagged = [r for r in annotated if r['pay'].get('excluded')]
     rec = L['reconcile'] or {}
